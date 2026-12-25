@@ -1,0 +1,164 @@
+
+
+A. internal/display/bufwindow.go
+
+Responsable de conocer la geometría real de la scrollbar.
+- Coordenada X de la scrollbar.
+- Inicio y altura del área desplazable.
+- Inicio y tamaño del indicador.
+- Posición proporcional al viewport.
+B. internal/action/actions.go
+
+Responsable de la interacción.
+- Detectar clic sobre la scrollbar.
+- Iniciar el arrastre.
+- Actualizar la posición durante el movimiento.
+- Finalizar el arrastre.
+- Evitar que los eventos se conviertan en selección de texto.
+
+
+La conversión debe considerar el recorrido real del indicador:
+\[P = H_{\text{track}} - H_{\text{thumb}}\]
+
+Donde:
+- \(P\): recorrido disponible.
+- \(H_{\text{track}}\): altura de la scrollbar.
+- \(H_{\text{thumb}}\): altura del indicador.
+La posición normalizada:
+\[r = \frac{y_{\text{thumb}}}{P}\]
+Y el desplazamiento:
+\[L_{\text{target}} = r \cdot L_{\text{max}}\]
+
+[Plan de Implementacion pensado]
+Fase 1 — Geometría compartida
+- Extraer el cálculo de la scrollbar.
+- Implementar detección de coordenadas.
+- Comprobar que el renderizado no cambia.
+- Añadir pruebas unitarias de geometría.
+Criterio de salida
+La scrollbar conserva exactamente su representación actual.
+
+Fase 2 — Click-to-scroll
+- Detectar clic izquierdo en la columna.
+- Calcular la posición proporcional.
+- Actualizar StartLine.
+- Evitar modificar el cursor o la selección.
+Criterio de salida
+Los clics desplazan correctamente el viewport.
+
+Fase 3 — Drag-to-scroll
+- Añadir estado de arrastre por pane.
+- Implementar el desplazamiento continuo.
+- Mantener el offset inicial del indicador.
+- Limpiar el estado en MouseRelease() y resetMouse().
+Criterio de salida
+El indicador sigue al ratón sin saltos ni selecciones accidentales.
+
+Fase 4 — Integración y regresión
+- Verificar splits horizontales y verticales.
+- Verificar cambios de tamaño.
+- Probar archivos grandes y pequeños.
+- Verificar softwrap.
+- Verificar compatibilidad con selección de texto y rueda del ratón.
+- Ejecutar go test ./... y go vet ./....
+
+[Casos de prueba obligatorios]
+Caso						Resultado esperado
+Archivo de 10 líneas		Sin scrollbar interactiva
+Archivo de 1.000 líneas		Click proporcional correcto
+Archivo de 100.000 líneas	Sin errores de cálculo
+Arrastre rápido				Seguimiento continuo
+Arrastre fuera de la pista	Posición limitada correctamente
+Dos panes verticales		Cada scrollbar controla su buffer
+Dos panes horizontales		Cada scrollbar controla su buffer
+Redimensionar terminal		Geometría actualizada
+Desactivar scrollbar		Sin estado de arrastre residual
+durante uso					
+
+Seleccionar texto			Comportamiento original conservado
+-----------------------------------------------------------------------------------------------
+[Error]
+El problema está en la combinación de estas funciones:
+- TabList.SetActive(): obtiene gestureActive mediante hasScrollbarGesture().
+- Tab.hasScrollbarGesture(): recorre todos los panes.
+- BufPane.hasScrollbarGesture(): devuelve true también cuando solo existe scrollbarReleaseGuard.
+- Tab.guardScrollbarRelease(): instala el guard en todos los panes.
+Esto mezcla dos estados diferentes:
+1. Un gesto de scrollbar que todavía está en curso.
+2. Un guard pendiente que únicamente espera consumir un release.
+Secuencia que puede producir el problema:
+1. Inicias un drag en el tab A, que contiene varios panes.
+2. Cambias al tab B.
+3. Se instalan guards en todos los panes de A y B.
+4. El release llega al pane activo de B y limpia su guard.
+5. Los demás panes de B conservan guards.
+6. Cambias de B a C.
+7. B.hasScrollbarGesture() encuentra los guards residuales y devuelve true.
+8. Se instalan nuevos guards en B y C.
+El cambio de tab puede propagar un estado que ya no representa un gesto activo. Esto contradice el objetivo de limpiar guards obsoletos.
+
+Corregido. Ahora el gesto activo y el release pendiente son estados separados:
+- BufPane.hasActiveScrollbarGesture() solo mira scrollbarGesture/scrollbarDragging.
+- BufPane.hasPendingScrollbarRelease() solo mira scrollbarReleaseGuard (bufpane.go:377).
+- Tab consulta únicamente el pane activo, que es el que recibe los eventos (tab.go:400).
+- Un cambio de pane/tab limpia todos los guards residuales y solo instala protección en el pane activo de destino (tab.go:159, tab.go:364).
+- Un guard residual en un pane inactivo ya no se interpreta como gesto activo ni se propaga.
+
+Añadí regresiones, incluyendo la secuencia completa A→B→release→C:
+TestScrollbarGestureAndReleaseGuardAreSeparate, TestTabSwitchDoesNotPropagateInactiveReleaseGuard,
+TestReleasedDestinationDoesNotGuardLaterTabSwitch, TestActivePendingScrollbarReleaseTransfersToDestination,
+TestTabSwitchGuardsOnlyDestinationActivePane,TestPaneSwitchGuardsOnlyDestinationPane.
+
+Hallazgo 2 — Un guard puede bloquear nuevos MousePress
+Caso límite pendiente
+En MousePress():
+if h.scrollbarReleaseGuard {
+    return true
+}
+Si el release esperado nunca llega —por pérdida de foco, interrupción del evento o cambio de contexto—, el siguiente clic también será consumido.
+El guard solo se limpia mediante MouseRelease(), clearScrollbarGesture() o los cambios de contexto que ejecutan esa limpieza.
+Recomiendo añadir un caso de prueba para un nuevo MousePress cuando existe un guard residual. Un nuevo press físico indica que debe revisarse el estado anterior, no bloquear indefinidamente la interacción.
+No cambiaría esto sin comprobar antes cómo garantiza tcell la entrega de eventos de liberación en las situaciones de pérdida de foco.
+
+- tcell v2.0.13 no tiene eventos de foco ni sintetiza un release al perder foco; solo documenta un best-effort para entregar releases.
+- Los terminales tampoco generan eventos de mouse mientras la ventana está desenfocada.
+- Micro solo resetea el estado en screen.RestartCallback = Tabs.ResetMouse (internal/action/tab.go:243) y en releases/switch de contexto.
+- Por tanto, un guard residual es posible. Sin embargo, con tcell.EventMouse un press nuevo y el primer evento de un drag continuado tras cambiar de pane son indistinguibles: ambos llegan como Button1. Limpiar el guard directamente en MousePress reabriría el bug de selección/cursor en el pane destino.
+Cambio añadido
+Añadí TestResidualReleaseGuardConsumesPressUntilRelease (internal/action/actions_test.go:1012), que verifica el comportamiento conservador y la recuperación:
+1. Un guard residual consume el siguiente MousePress sin mover el cursor.
+2. El MouseRelease limpia el guard.
+3. El siguiente press ya se procesa normalmente.
+Es decir, el primer clic puede perderse, pero el estado no queda bloqueado permanentemente mientras los releases vuelvan a entregarse.
+No cambié MousePress para limpiar el guard porque no hay señal fiable para distinguir un press físico nuevo del primer drag-as-press del pane destino. La corrección robusta requeriría habilitar focus reporting (?1004) y limpiar en FocusOut, o exponer el bit de motion de tcell; no lo implementé en este alcance.
+Validación
+- go test -count=1 ./internal/... PASS
+- gofmt y git diff --check limpios
+- go vet ./internal/... solo warnings preexistentes
+- Diff: 4 archivos rastreados, +339/-20; tests 1039 y 817 líneas
+- Diff completo actualizado: /tmp/opencode/phase3-full.diff (2354 líneas)
+Sin commit.
+
+
+
+Hallazgo 3 — Aritmética de la geometría
+scaleToRange() y scaleToRangeCeil() utilizan math/bits, lo cual es apropiado para evitar overflow en la multiplicación de la conversión.
+
+Sin embargo, scrollbarGeometry() todavía utiliza:
+thumbStart = int(int64(startLine) * int64(travel) / int64(maxStart))
+
+
+Para mantener una política aritmética uniforme, sería mejor utilizar scaleToRange(startLine, maxStart, travel).
+
+Es un endurecimiento para valores extremos, no una regresión demostrada en tamaños de buffer normales.
+
+scrollbarGeometry() ahora usa la misma conversión overflow-safe:
+thumbStart = scaleToRange(startLine, maxStart, travel)
+Mantuve el clamp posterior y añadí el caso extremo math.MaxInt en TestScrollbarGeometry, que verifica que el thumb queda al final del track (ThumbStart == 8).
+Validación:
+- go test -count=1 ./internal/... PASS
+- gofmt y git diff --check limpios
+- go vet ./internal/... solo warnings preexistentes
+- Diff completo actualizado: /tmp/opencode/phase3-full.diff (2356 líneas)
+Sin commit.
+
